@@ -1,4 +1,9 @@
-
-python-telegram-bot
-yfinance
-pandas
+services:
+  - type: worker
+    name: smart-candle-ai-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
