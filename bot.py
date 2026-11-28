@@ -10,6 +10,7 @@ from telegram.ext import (
 )
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 TIMEFRAMES = {
     "1m": {"label": "دقيقة واحدة", "interval": "1m", "period": "5d"},
     "5m": {"label": "5 دقائق", "interval": "5m", "period": "5d"},
@@ -64,7 +65,6 @@ def get_frame(ticker: str, timeframe: str) -> pd.DataFrame:
     if not all(col in df.columns for col in needed):
         raise ValueError("بيانات الشموع غير مكتملة.")
     df = df.dropna(subset=needed)
-    # Ignore the still-forming candle.
     if len(df) > 1:
         df = df.iloc[:-1]
     if len(df) < 35:
@@ -76,20 +76,16 @@ def analyze(pair: str, ticker: str, timeframe: str) -> str:
     df = get_frame(ticker, timeframe)
     close = df["Close"].astype(float)
     open_ = df["Open"].astype(float)
-
     ema9 = close.ewm(span=9, adjust=False).mean()
     ema21 = close.ewm(span=21, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
-
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, 1e-12)
     rsi = float((100 - (100 / (1 + rs))).iloc[-1])
-
     macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     macd_signal = macd.ewm(span=9, adjust=False).mean()
-
     last = float(close.iloc[-1])
     prev = float(close.iloc[-2])
     candle_up = float(close.iloc[-1]) > float(open_.iloc[-1])
@@ -103,18 +99,15 @@ def analyze(pair: str, ticker: str, timeframe: str) -> str:
     score += 1 if last > prev else -1
 
     direction = "صعود 🟢" if score >= 0 else "هبوط 🔴"
-    # This is an indicator-agreement score, NOT a measured win probability.
+    # Agreement score, not a statistically validated win probability.
     confidence = min(76, 50 + abs(score) * 4)
     if 45 <= rsi <= 55:
         confidence = max(50, confidence - 4)
-
     stamp = datetime.now(timezone.utc).strftime("%H:%M UTC")
-    tf_label = TIMEFRAMES[timeframe]["label"]
     candle_label = "صاعدة" if candle_up else "هابطة"
-
     return (
         f"📊 *تحليل {pair}*\n"
-        f"⏱ *الإطار:* {tf_label}\n\n"
+        f"⏱ *الإطار:* {TIMEFRAMES[timeframe]['label']}\n\n"
         f"*الاتجاه المرجّح:* {direction}\n"
         f"*توافق المؤشرات:* {confidence}%\n"
         f"*RSI:* {rsi:.1f}\n"
@@ -138,11 +131,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def timeframe_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     timeframe = query.data.split(":", 1)[1]
     if timeframe == "15s":
         await query.answer("مصدر الأسعار الحالي لا يدعم بيانات 15 ثانية.", show_alert=True)
         return
+    await query.answer()
     context.user_data["timeframe"] = timeframe
     await query.edit_message_text(
         f"اختر زوج العملات لتحليله على إطار {TIMEFRAMES[timeframe]['label']}:",
@@ -206,6 +199,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing.")
+    if not WEBHOOK_SECRET:
+        raise SystemExit("WEBHOOK_SECRET is missing.")
+    external_url = os.getenv("RENDER_EXTERNAL_URL")
+    if not external_url:
+        raise SystemExit("RENDER_EXTERNAL_URL is missing.")
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -213,8 +211,12 @@ def main():
     app.add_handler(CallbackQueryHandler(choose_pair, pattern=r"^pair:"))
     app.add_handler(CallbackQueryHandler(back_to_timeframes, pattern=r"^back:tf$"))
     app.add_handler(CallbackQueryHandler(back_to_pairs, pattern=r"^back:pairs$"))
-    log.info("Smart Candle AI bot is starting.")
-    app.run_polling()
+    port = int(os.getenv("PORT", "10000"))
+    log.info("Smart Candle AI webhook is starting.")
+    app.run_webhook(
+        listen="0.0.0.0", port=port, url_path=WEBHOOK_SECRET,
+        webhook_url=f"{external_url.rstrip('/')}/{WEBHOOK_SECRET}"
+    )
 
 
 if __name__ == "__main__":
