@@ -1,34 +1,41 @@
-import os
 import logging
+import os
 from datetime import datetime, timezone
 
-import yfinance as yf
 import pandas as pd
+import yfinance as yf
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, ContextTypes
+)
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TIMEFRAMES = {
+    "1m": {"label": "دقيقة واحدة", "interval": "1m", "period": "5d"},
+    "5m": {"label": "5 دقائق", "interval": "5m", "period": "5d"},
+}
 PAIRS = {
-    "EUR/USD": "EURUSD=X",
-    "GBP/USD": "GBPUSD=X",
-    "USD/JPY": "JPY=X",
-    "AUD/USD": "AUDUSD=X",
-    "USD/CHF": "CHF=X",
-    "USD/CAD": "CAD=X",
-    "NZD/USD": "NZDUSD=X",
-    "EUR/GBP": "EURGBP=X",
-    "EUR/JPY": "EURJPY=X",
-    "GBP/JPY": "GBPJPY=X",
-    "EUR/CHF": "EURCHF=X",
-    "GBP/CHF": "GBPCHF=X",
-    "AUD/JPY": "AUDJPY=X",
-    "CAD/JPY": "CADJPY=X",
-    "EUR/AUD": "EURAUD=X",
-    "GBP/AUD": "GBPAUD=X",
+    "EUR/USD": "EURUSD=X", "GBP/USD": "GBPUSD=X",
+    "USD/JPY": "JPY=X", "AUD/USD": "AUDUSD=X",
+    "USD/CHF": "CHF=X", "USD/CAD": "CAD=X",
+    "NZD/USD": "NZDUSD=X", "EUR/GBP": "EURGBP=X",
+    "EUR/JPY": "EURJPY=X", "GBP/JPY": "GBPJPY=X",
+    "EUR/CHF": "EURCHF=X", "GBP/CHF": "GBPCHF=X",
+    "AUD/JPY": "AUDJPY=X", "CAD/JPY": "CADJPY=X",
+    "EUR/AUD": "EURAUD=X", "GBP/AUD": "GBPAUD=X",
 }
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("smartcandle")
+
+
+def timeframe_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏱ دقيقة واحدة", callback_data="tf:1m")],
+        [InlineKeyboardButton("⏱ 5 دقائق", callback_data="tf:5m")],
+        [InlineKeyboardButton("15 ثانية (غير متاح حالياً)", callback_data="tf:15s")],
+    ])
+
 
 def pair_keyboard():
     rows, row = [], []
@@ -39,119 +46,176 @@ def pair_keyboard():
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("🔄 تحديث الأزواج", callback_data="menu")])
+    rows.append([InlineKeyboardButton("↩ تغيير الإطار الزمني", callback_data="back:tf")])
     return InlineKeyboardMarkup(rows)
 
-def indicators(df):
+
+def get_frame(ticker: str, timeframe: str) -> pd.DataFrame:
+    settings = TIMEFRAMES[timeframe]
+    df = yf.download(
+        ticker, period=settings["period"], interval=settings["interval"],
+        progress=False, auto_adjust=False, threads=False
+    )
+    if df is None or df.empty:
+        raise ValueError("مصدر الأسعار لم يُرجع بيانات.")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    needed = ["Open", "High", "Low", "Close"]
+    if not all(col in df.columns for col in needed):
+        raise ValueError("بيانات الشموع غير مكتملة.")
+    df = df.dropna(subset=needed)
+    # Ignore the still-forming candle.
+    if len(df) > 1:
+        df = df.iloc[:-1]
+    if len(df) < 35:
+        raise ValueError("عدد الشموع المتاح غير كافٍ.")
+    return df
+
+
+def analyze(pair: str, ticker: str, timeframe: str) -> str:
+    df = get_frame(ticker, timeframe)
     close = df["Close"].astype(float)
+    open_ = df["Open"].astype(float)
+
     ema9 = close.ewm(span=9, adjust=False).mean()
     ema21 = close.ewm(span=21, adjust=False).mean()
+    ema50 = close.ewm(span=50, adjust=False).mean()
+
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, 1e-12)
-    rsi = 100 - (100 / (1 + rs))
-    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-    signal = macd.ewm(span=9, adjust=False).mean()
-    return float(ema9.iloc[-1]), float(ema21.iloc[-1]), float(rsi.iloc[-1]), float(macd.iloc[-1] - signal.iloc[-1])
+    rsi = float((100 - (100 / (1 + rs))).iloc[-1])
 
-def analyze(pair, ticker):
-    df = yf.download(ticker, period="5d", interval="5m", progress=False, auto_adjust=False)
-    if df is None or df.empty or len(df) < 40:
-        raise ValueError("لم تصل بيانات كافية لهذا الزوج حالياً.")
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df.dropna(subset=["Close"])
-    # Ignore the currently forming candle.
-    df = df.iloc[:-1]
-    if len(df) < 35:
-        raise ValueError("البيانات المتاحة غير كافية للتحليل.")
-    ema9, ema21, rsi, macd_hist = indicators(df)
-    last = float(df["Close"].iloc[-1])
-    prev = float(df["Close"].iloc[-2])
+    macd = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_signal = macd.ewm(span=9, adjust=False).mean()
+
+    last = float(close.iloc[-1])
+    prev = float(close.iloc[-2])
+    candle_up = float(close.iloc[-1]) > float(open_.iloc[-1])
+
     score = 0
-    score += 1 if ema9 > ema21 else -1
-    score += 1 if last > ema9 else -1
-    score += 1 if macd_hist > 0 else -1
+    score += 1 if ema9.iloc[-1] > ema21.iloc[-1] else -1
+    score += 1 if ema21.iloc[-1] > ema50.iloc[-1] else -1
+    score += 1 if last > ema9.iloc[-1] else -1
+    score += 1 if macd.iloc[-1] > macd_signal.iloc[-1] else -1
+    score += 1 if candle_up else -1
     score += 1 if last > prev else -1
 
-    if score >= 3 and 50 <= rsi <= 68:
-        signal_text, icon = "شراء (CALL)", "🟢"
-        reason = "الاتجاه القصير صاعد، والزخم إيجابي."
-    elif score <= -3 and 32 <= rsi <= 50:
-        signal_text, icon = "بيع (PUT)", "🔴"
-        reason = "الاتجاه القصير هابط، والزخم سلبي."
-    else:
-        signal_text, icon = "انتظار", "🟡"
-        reason = "الإشارات غير متوافقة بما يكفي؛ الأفضل عدم الدخول."
+    direction = "صعود 🟢" if score >= 0 else "هبوط 🔴"
+    # This is an indicator-agreement score, NOT a measured win probability.
+    confidence = min(76, 50 + abs(score) * 4)
+    if 45 <= rsi <= 55:
+        confidence = max(50, confidence - 4)
+
     stamp = datetime.now(timezone.utc).strftime("%H:%M UTC")
+    tf_label = TIMEFRAMES[timeframe]["label"]
+    candle_label = "صاعدة" if candle_up else "هابطة"
+
     return (
-        f"{icon} *نتيجة تحليل {pair} — إطار 5 دقائق*\n\n"
-        f"*الإشارة:* {signal_text}\n"
-        f"*قوة توافق المؤشرات:* {abs(score)}/4\n"
+        f"📊 *تحليل {pair}*\n"
+        f"⏱ *الإطار:* {tf_label}\n\n"
+        f"*الاتجاه المرجّح:* {direction}\n"
+        f"*توافق المؤشرات:* {confidence}%\n"
         f"*RSI:* {rsi:.1f}\n"
+        f"*آخر شمعة مغلقة:* {candle_label}\n"
         f"*السعر المرجعي:* {last:.5f}\n"
-        f"*السبب:* {reason}\n"
         f"*وقت التحليل:* {stamp}\n\n"
-        "⚠️ هذه قراءة تعليمية آلية وليست ضماناً للربح أو توصية مؤكدة. "
-        "قد تختلف الأسعار عن Pocket Option، وخصوصاً OTC. اختبرها تجريبياً أولاً."
+        "⚠️ النسبة تقدير لتوافق المؤشرات وليست نسبة نجاح مثبتة أو ضماناً. "
+        "الأسعار من Yahoo Finance وقد تختلف عن Pocket Option. "
+        "أزواج OTC غير مدعومة بهذا المصدر."
     )
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📊 اطلب توصية", callback_data="menu")]
-    ])
+    context.user_data.clear()
     await update.message.reply_text(
         "أهلاً بك في *Smart Candle AI* 👋\n"
-        "اختر اطلب توصية، ثم اختر زوج العملات لتحليله على إطار 5 دقائق.",
-        reply_markup=keyboard, parse_mode="Markdown"
+        "اختر الإطار الزمني، وبعدها اختر زوج العملات.",
+        reply_markup=timeframe_keyboard(), parse_mode="Markdown"
     )
 
-async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+async def timeframe_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    timeframe = query.data.split(":", 1)[1]
+    if timeframe == "15s":
+        await query.answer("مصدر الأسعار الحالي لا يدعم بيانات 15 ثانية.", show_alert=True)
+        return
+    context.user_data["timeframe"] = timeframe
     await query.edit_message_text(
-        "اختر زوج العملات الذي تريد تحليله:",
+        f"اختر زوج العملات لتحليله على إطار {TIMEFRAMES[timeframe]['label']}:",
         reply_markup=pair_keyboard()
     )
+
+
+async def back_to_timeframes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.pop("timeframe", None)
+    await query.edit_message_text("اختر الإطار الزمني:", reply_markup=timeframe_keyboard())
+
 
 async def choose_pair(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer("جارٍ تحليل الزوج...")
     pair = query.data.split(":", 1)[1]
     ticker = PAIRS.get(pair)
-    if not ticker:
-        await query.edit_message_text("هذا الزوج غير متاح حالياً.", reply_markup=pair_keyboard())
+    timeframe = context.user_data.get("timeframe")
+    if not ticker or not timeframe:
+        await query.edit_message_text("ابدأ من جديد عبر /start")
         return
     try:
-        result = analyze(pair, ticker)
-        await query.edit_message_text(result, parse_mode="Markdown",
+        result = analyze(pair, ticker, timeframe)
+        await query.edit_message_text(
+            result, parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔁 تحليل زوج آخر", callback_data="menu")]
-            ]))
-    except Exception as exc:
+                [InlineKeyboardButton("🔁 تحليل زوج آخر", callback_data="back:pairs")],
+                [InlineKeyboardButton("⏱ تغيير الإطار", callback_data="back:tf")],
+            ])
+        )
+    except Exception:
         log.exception("Analysis failed for %s", pair)
         await query.edit_message_text(
-            f"تعذّر جلب بيانات {pair} حالياً. جرّب بعد قليل.\n"
-            "ملاحظة: مصدر الأسعار قد يتوقف أو يتأخر أحياناً.",
+            f"تعذّر جلب بيانات {pair} حالياً. جرّب بعد قليل.",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔁 اختيار زوج آخر", callback_data="menu")]
+                [InlineKeyboardButton("🔄 إعادة المحاولة", callback_data=f"pair:{pair}")],
+                [InlineKeyboardButton("↩ القائمة", callback_data="back:pairs")],
             ])
         )
 
+
+async def back_to_pairs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    timeframe = context.user_data.get("timeframe")
+    if not timeframe:
+        await query.edit_message_text("اختر الإطار الزمني:", reply_markup=timeframe_keyboard())
+        return
+    await query.edit_message_text(
+        f"اختر زوج العملات على إطار {TIMEFRAMES[timeframe]['label']}:",
+        reply_markup=pair_keyboard()
+    )
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("اضغط /start ثم «اطلب توصية» واختر الزوج من القائمة.")
+    await update.message.reply_text("اكتب /start ثم اختر الإطار الزمني والزوج.")
+
 
 def main():
     if not TOKEN:
-        raise SystemExit("ضع TELEGRAM_BOT_TOKEN في متغيرات البيئة أولاً.")
+        raise SystemExit("TELEGRAM_BOT_TOKEN is missing.")
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CallbackQueryHandler(menu, pattern=r"^menu$"))
+    app.add_handler(CallbackQueryHandler(timeframe_callback, pattern=r"^tf:"))
     app.add_handler(CallbackQueryHandler(choose_pair, pattern=r"^pair:"))
-    log.info("Smart Candle AI is running.")
+    app.add_handler(CallbackQueryHandler(back_to_timeframes, pattern=r"^back:tf$"))
+    app.add_handler(CallbackQueryHandler(back_to_pairs, pattern=r"^back:pairs$"))
+    log.info("Smart Candle AI bot is starting.")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
